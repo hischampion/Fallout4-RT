@@ -6534,6 +6534,90 @@ struct AmbientOcclusion {
     double ms = 0; long frames = 0;
 };
 static AmbientOcclusion ao;
+
+// The game multiplies the entire deferred composite, including self-emission,
+// by its SAO texture. Exclude the Pip-Boy's emissive first-person pixels from
+// that occlusion while preserving the AO on the unlit wrist and the world.
+static void FixPipboyEmissiveAo(const game::RendererData* rd, void* manager)
+{
+    static const bool enabled = !EnvIs("F4RHI_PIPBOY_AO_FIX", "0");
+    if (!enabled || g.mode != 3 || !rd || !manager) return;
+    const char* mgr = static_cast<const char*>(manager);
+    if (*reinterpret_cast<const int*>(mgr + 0xfb4) <= 0) return;
+    const UINT* ids = reinterpret_cast<const UINT*>(mgr + game::kRenderTargetIds);
+    const UINT* depths = reinterpret_cast<const UINT*>(mgr + game::kDepthStencilTargetIds);
+    const UINT ai = ids[39], ei = ids[31], di = depths[game::DS_MAIN];
+    if (ai >= 101 || ei >= 101 || di >= 13) return;
+    const auto& target = rd->renderTargets[ai];
+    ID3D11ShaderResourceView* sr[2] = { rd->renderTargets[ei].srView, rd->depthStencilTargets[di].srViewDepth };
+    if (!target.texture || !target.rtView || !sr[0] || !sr[1] || !dv.deferred) {
+        static bool said = false;
+        if (!said) { said = true; Log("Pip-Boy AO correction unavailable: target %p view %p emissive %p depth %p", target.texture, target.rtView, sr[0], sr[1]); }
+        return;
+    }
+    static bool tried = false;
+    static ComPtr<ID3D11PixelShader> ps;
+    static ComPtr<ID3D11BlendState> blend;
+    static ComPtr<ID3D11DepthStencilState> depthState;
+    static ComPtr<ID3D11RasterizerState> raster;
+    if (!tried) {
+        tried = true;
+        static const char code[] = R"hlsl(
+Texture2D<float4> glow : register(t0);
+Texture2D<float> depth : register(t1);
+float4 main(float4 pos : SV_Position) : SV_Target
+{
+    int2 p = int2(pos.xy) * 2;
+    [unroll] for(int y = 0; y < 2; ++y) {
+        [unroll] for(int x = 0; x < 2; ++x) {
+            int2 q = p + int2(x,y);
+            float3 e = glow.Load(int3(q,0)).rgb;
+            if (depth.Load(int3(q,0)) <= 0.01 && max(e.r,max(e.g,e.b)) > 0.0001)
+                return float4(1,1,1,1);
+        }
+    }
+    discard;
+    return 0;
+}
+)hlsl";
+        ComPtr<ID3DBlob> bytecode, errors;
+        if (FAILED(D3DCompile(code, sizeof code - 1, "pipboy_ao", nullptr, nullptr, "main", "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &bytecode, &errors))) {
+            Log("Pip-Boy AO correction shader failed: %s", errors ? (const char*)errors->GetBufferPointer() : "unknown error");
+            return;
+        }
+        if (FAILED(g.device11->CreatePixelShader(bytecode->GetBufferPointer(), bytecode->GetBufferSize(), nullptr, &ps))) return;
+        D3D11_BLEND_DESC b = {}; b.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_RED;
+        if (FAILED(g.device11->CreateBlendState(&b, &blend))) return;
+        D3D11_DEPTH_STENCIL_DESC d = {}; d.DepthEnable = FALSE; d.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO; d.DepthFunc = D3D11_COMPARISON_ALWAYS;
+        if (FAILED(g.device11->CreateDepthStencilState(&d, &depthState))) return;
+        D3D11_RASTERIZER_DESC rs = {}; rs.FillMode = D3D11_FILL_SOLID; rs.CullMode = D3D11_CULL_NONE; rs.DepthClipEnable = TRUE;
+        if (FAILED(g.device11->CreateRasterizerState(&rs, &raster))) return;
+    }
+    if (!ps || !blend || !depthState || !raster) return;
+    D3D11_TEXTURE2D_DESC td = {}; target.texture->GetDesc(&td);
+    const float* scale = reinterpret_cast<const float*>(mgr + 0xf88);
+    D3D11_VIEWPORT viewport = { 0, 0, floorf(td.Width * scale[0]), floorf(td.Height * scale[1]), 0, 1 };
+    if (viewport.Width < 1 || viewport.Height < 1) return;
+    ID3D11DeviceContext* context = dv.deferred.Get();
+    context->OMSetRenderTargets(1, &target.rtView, nullptr);
+    context->OMSetBlendState(blend.Get(), nullptr, ~0u);
+    context->OMSetDepthStencilState(depthState.Get(), 0);
+    context->RSSetState(raster.Get());
+    context->RSSetViewports(1, &viewport);
+    context->IASetInputLayout(nullptr);
+    context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    context->VSSetShader(dv.vs11.Get(), nullptr, 0);
+    context->PSSetShader(ps.Get(), nullptr, 0);
+    context->PSSetShaderResources(0, 2, sr);
+    context->Draw(3, 0);
+    ComPtr<ID3D11CommandList> commands;
+    if (SUCCEEDED(context->FinishCommandList(FALSE, &commands))) {
+        g.context11->ExecuteCommandList(commands.Get(), TRUE);
+        static long frames = 0;
+        if (frames++ % 600 == 0) Log("Pip-Boy AO correction: protected emissive pixels in %ux%u AO target, viewport %.0fx%.0f (%ld frames)", td.Width, td.Height, viewport.Width, viewport.Height, frames);
+    }
+}
+
 // The game asks for its lamps (F4RHI_LightShadows) only when it has one to draw (the counts at +0x148 and +0x14c of the scene it draws, 0x1467231b0): whether it will this frame
 static bool GameLamps() { __try { const char* const s = *reinterpret_cast<const char* const*>(reinterpret_cast<const char*>(GetModuleHandleA(nullptr)) + 0x67231b0); return !s || *reinterpret_cast<const UINT*>(s + 0x148) || *reinterpret_cast<const UINT*>(s + 0x14c); } __except (EXCEPTION_EXECUTE_HANDLER) { return true; } }
 __declspec(dllexport) int __cdecl F4RHI_Ambient(int stage, void* rendererData, void* renderTargetManager, int secondTarget)
@@ -6657,6 +6741,7 @@ __declspec(dllexport) int __cdecl F4RHI_Ambient(int stage, void* rendererData, v
         if (debugViewAo && !ao.gi && ao.frames % 300 == 299) { static int n = 0; SaveShot(n++, (UINT64)ao.frames, ao.ao11.Get(), "ao"); }   // the raw traced picture
         for (auto*& v : ao.saved) if (v) { v->Release(); v = nullptr; }
         if (ao.savedDs) { ao.savedDs->Release(); ao.savedDs = nullptr; }
+        FixPipboyEmissiveAo(rd, renderTargetManager);
         ao.active = false;
         if (armlight::Lit() && !GameLamps()) { F4RHI_LightShadows(0, nullptr, 0, rendererData, renderTargetManager, secondTarget); F4RHI_LightShadows(2, nullptr, 0, rendererData, renderTargetManager, secondTarget); }   // the light the character carries, where no lamp of the game's burns
         return 1;
